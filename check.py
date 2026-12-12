@@ -14,16 +14,25 @@ import termios
 import time
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
-from pathlib import PurePosixPath
-
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE_MANIFEST = ROOT / "Cargo.toml"
 DEFAULT_MAX_SOURCE_FILE_LINES = 2500
 DEFAULT_SOURCE_FILE_INCLUDE = ("*.rs", "**/*.rs")
 IGNORED_SOURCE_DIRS = frozenset(
-    {".direnv", ".git", ".hg", ".jj", ".svn", "__pycache__", "node_modules", "target", "vendor"}
+    {
+        ".direnv",
+        ".git",
+        ".hg",
+        ".jj",
+        ".svn",
+        ".worktrees",
+        "__pycache__",
+        "node_modules",
+        "target",
+        "vendor",
+    }
 )
 Command = tuple[str, ...]
 CommandSequence = tuple[Command, ...]
@@ -42,7 +51,11 @@ def load_workspace_metadata() -> dict[str, object]:
 
 
 def load_command(value: object, *, key_path: str) -> Command:
-    if not isinstance(value, list) or not value or not all(isinstance(part, str) and part for part in value):
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(part, str) and part for part in value)
+    ):
         raise SystemExit(f"[check] invalid {key_path}: expected a non-empty string list")
     return tuple(value)
 
@@ -57,39 +70,31 @@ def load_command_sequence(value: object, *, key_path: str) -> CommandSequence:
     return tuple(commands)
 
 
-def load_commands(metadata: dict[str, object]) -> dict[str, Command | CommandSequence]:
-    commands: dict[str, Command | CommandSequence] = {
-        "format_command": load_command(
-            metadata.get("format_command"),
-            key_path="workspace.metadata.rust-starter.format_command",
-        ),
-        "clippy_command": load_command(
-            metadata.get("clippy_command"),
-            key_path="workspace.metadata.rust-starter.clippy_command",
-        ),
-        "test_command": load_command(
-            metadata.get("test_command"),
-            key_path="workspace.metadata.rust-starter.test_command",
-        ),
-        "canonicalize_commands": load_command_sequence(
+@dataclass(frozen=True, slots=True)
+class Commands:
+    fmt: Command
+    clippy: Command
+    test: Command
+    canonicalize: CommandSequence
+    doc: Command | None
+    install: Command | None
+
+
+def load_commands(metadata: dict[str, object]) -> Commands:
+    def one(key: str) -> Command:
+        return load_command(metadata.get(key), key_path=f"workspace.metadata.rust-starter.{key}")
+
+    return Commands(
+        fmt=one("format_command"),
+        clippy=one("clippy_command"),
+        test=one("test_command"),
+        canonicalize=load_command_sequence(
             metadata.get("canonicalize_commands"),
             key_path="workspace.metadata.rust-starter.canonicalize_commands",
         ),
-    }
-
-    raw_doc_command = metadata.get("doc_command")
-    if raw_doc_command is not None:
-        commands["doc_command"] = load_command(
-            raw_doc_command,
-            key_path="workspace.metadata.rust-starter.doc_command",
-        )
-    raw_install_command = metadata.get("install_command")
-    if raw_install_command is not None:
-        commands["install_command"] = load_command(
-            raw_install_command,
-            key_path="workspace.metadata.rust-starter.install_command",
-        )
-    return commands
+        doc=one("doc_command") if "doc_command" in metadata else None,
+        install=one("install_command") if "install_command" in metadata else None,
+    )
 
 
 def load_patterns(
@@ -113,7 +118,9 @@ def load_source_file_policy(metadata: dict[str, object]) -> SourceFilePolicy:
     if raw_policy is None:
         return SourceFilePolicy(DEFAULT_MAX_SOURCE_FILE_LINES, DEFAULT_SOURCE_FILE_INCLUDE, ())
     if not isinstance(raw_policy, dict):
-        raise SystemExit("[check] invalid workspace.metadata.rust-starter.source_files: expected a table")
+        raise SystemExit(
+            "[check] invalid workspace.metadata.rust-starter.source_files: expected a table"
+        )
 
     max_lines = raw_policy.get("max_lines", DEFAULT_MAX_SOURCE_FILE_LINES)
     if not isinstance(max_lines, int) or max_lines <= 0:
@@ -138,7 +145,7 @@ def load_source_file_policy(metadata: dict[str, object]) -> SourceFilePolicy:
 
 def run(name: str, argv: Command) -> None:
     print(f"[check] {name}: {' '.join(argv)}", flush=True)
-    proc = subprocess.run(argv, cwd=ROOT)
+    proc = subprocess.run(argv, cwd=ROOT, check=False)
     if proc.returncode != 0:
         raise SystemExit(proc.returncode)
 
@@ -176,6 +183,7 @@ def verify_generated_licenses() -> None:
                 "about.hbs",
             ),
             cwd=ROOT,
+            check=False,
         )
         if proc.returncode != 0:
             raise SystemExit(proc.returncode)
@@ -224,7 +232,8 @@ def verify_terminal_exit(binary: Path, exit_signal: signal.Signals | None) -> No
         )
         output = drain_pty(master, time.monotonic() + 0.5)
         if exit_signal is None:
-            os.write(master, b"q")
+            # Global quit also has to interrupt a pending fold sequence.
+            os.write(master, b"2zq")
             expected = 0
         else:
             process.send_signal(exit_signal)
@@ -256,7 +265,7 @@ def verify_terminal_lifecycle(binary: Path | None = None) -> None:
         binary = binary_path()
     print("[check] terminal: non-TTY, quit, SIGHUP, SIGTERM", flush=True)
     non_tty = subprocess.run(
-        (str(binary),), cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True
+        (str(binary),), cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
     )
     if non_tty.returncode == 0 or "requires an interactive terminal" not in non_tty.stderr:
         raise SystemExit("[check] non-TTY invocation lacks its explicit prerequisite diagnostic")
@@ -352,20 +361,20 @@ def main() -> None:
         raise SystemExit("[check] --binary belongs only to lifecycle mode")
 
     if args.mode in {"fix", "canon"}:
-        run_command_sequence("canonicalize", commands["canonicalize_commands"])
+        run_command_sequence("canonicalize", commands.canonicalize)
         return
 
     enforce_source_file_policy(source_file_policy)
     verify_python_sources()
     if args.mode not in {"source", "verify"}:
-        run_command_sequence("canonicalize", commands["canonicalize_commands"])
+        run_command_sequence("canonicalize", commands.canonicalize)
 
-    run("fmt", commands["format_command"])
-    run("clippy", commands["clippy_command"])
-    run("test", commands["test_command"])
+    run("fmt", commands.fmt)
+    run("clippy", commands.clippy)
+    run("test", commands.test)
 
-    if args.mode in {"source", "verify", "deep", "install"} and "doc_command" in commands:
-        run("doc", commands["doc_command"])
+    if args.mode in {"source", "verify", "deep", "install"} and commands.doc is not None:
+        run("doc", commands.doc)
     if args.mode in {"verify", "deep", "install"}:
         run("audit", ("cargo", "audit"))
     if args.mode in {"source", "verify", "deep", "install"}:
@@ -373,7 +382,9 @@ def main() -> None:
     if args.mode in {"verify", "deep", "install"}:
         verify_terminal_lifecycle()
     if args.mode == "install":
-        run("install", commands["install_command"])
+        if commands.install is None:
+            raise SystemExit("[check] configure install_command before installing")
+        run("install", commands.install)
 
 
 if __name__ == "__main__":

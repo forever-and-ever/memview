@@ -1,9 +1,14 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -12,7 +17,6 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE_MANIFEST = ROOT / "Cargo.toml"
@@ -28,13 +32,9 @@ class Version:
 
     @classmethod
     def parse(cls, raw: str) -> Version:
-        parts = raw.split(".")
-        if len(parts) != 3:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", raw):
             raise SystemExit(f"[publish] expected x.y.z version, got {raw!r}")
-        try:
-            major, minor, patch = (int(part) for part in parts)
-        except ValueError as error:
-            raise SystemExit(f"[publish] expected numeric x.y.z version, got {raw!r}") from error
+        major, minor, patch = map(int, raw.split("."))
         return cls(major, minor, patch)
 
     def next_patch(self) -> Version:
@@ -59,7 +59,10 @@ def output(*argv: str) -> str:
 def require_clean_worktree() -> None:
     status = output("git", "status", "--porcelain")
     if status:
-        print("[publish] dirty worktree; commit or stash before releasing", file=sys.stderr)
+        print(
+            "[publish] dirty worktree; commit or stash before releasing",
+            file=sys.stderr,
+        )
         print(status, file=sys.stderr)
         raise SystemExit(1)
 
@@ -88,14 +91,15 @@ def release_tags() -> list[Version]:
     return sorted(versions)
 
 
-def rev_parse(rev: str) -> str | None:
+def tagged_commit(version: Version) -> str | None:
+    ref = f"refs/tags/{version.tag()}"
     try:
-        return output("git", "rev-list", "-n", "1", rev)
+        return output("git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     except subprocess.CalledProcessError:
         return None
 
 
-def crate_version_published(version: Version) -> bool:
+def published_checksum(version: Version) -> str | None:
     request = urllib.request.Request(
         CRATES_IO_API,
         headers={"User-Agent": "memview-publish/2.0"},
@@ -105,7 +109,19 @@ def crate_version_published(version: Version) -> bool:
             payload = json.load(response)
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
         raise SystemExit(f"[publish] could not query crates.io: {error}") from error
-    return any(entry.get("num") == str(version) for entry in payload.get("versions", []))
+    if not isinstance(payload, dict) or not isinstance(payload.get("versions"), list):
+        raise SystemExit("[publish] crates.io returned no version list")
+    for entry in payload["versions"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("num"), str):
+            raise SystemExit("[publish] invalid crates.io version record")
+        if entry["num"] == str(version):
+            digest = entry.get("checksum")
+            if entry.get("yanked") is not False:
+                raise SystemExit(f"[publish] {version} is not an active release")
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise SystemExit(f"[publish] missing crates.io checksum for {version}")
+            return digest
+    return None
 
 
 def planned_version(explicit: str | None) -> Version:
@@ -113,7 +129,7 @@ def planned_version(explicit: str | None) -> Version:
     tags = release_tags()
     latest = tags[-1] if tags else None
     head = output("git", "rev-parse", "HEAD")
-    tagged_head = latest is not None and rev_parse(latest.tag()) == head
+    tagged_head = latest is not None and tagged_commit(latest) == head
 
     if explicit is not None:
         planned = Version.parse(explicit)
@@ -136,9 +152,14 @@ def preflight_remotes() -> None:
         if len(rows) != 2:
             raise SystemExit(f"[publish] {remote} has no unambiguous main branch")
         remote_head = rows[0]
-        if subprocess.run(
-            ["git", "merge-base", "--is-ancestor", remote_head, head], cwd=ROOT
-        ).returncode != 0:
+        if (
+            subprocess.run(
+                ["git", "merge-base", "--is-ancestor", remote_head, head],
+                cwd=ROOT,
+                check=False,
+            ).returncode
+            != 0
+        ):
             raise SystemExit(f"[publish] {remote}/main {remote_head} is not an ancestor of {head}")
         print(f"[publish] preflight {remote}/main {remote_head}", flush=True)
 
@@ -167,17 +188,21 @@ def prepare_release_commit(version: Version) -> None:
         "Cargo.lock",
         "crates/memview/THIRD-PARTY-LICENSES.html",
     )
-    run("git", "commit", "-m", f"Release memview {version}")
+    run("git", "commit", "-S", "-m", f"Release memview {version}")
 
 
-def ensure_tag(version: Version) -> None:
+def ensure_tag(version: Version, head: str, *, create: bool) -> str:
     tag = version.tag()
-    head = output("git", "rev-parse", "HEAD")
-    tagged = rev_parse(tag)
-    if tagged is None:
-        run("git", "tag", "-a", tag, "-m", f"memview {version}")
+    tagged = tagged_commit(version)
+    if tagged is None and create:
+        run("git", "tag", "-s", tag, head, "-m", f"Release memview {version}")
     elif tagged != head:
         raise SystemExit(f"[publish] {tag} points at {tagged}, not HEAD {head}")
+    tag_object = output("git", "rev-parse", f"refs/tags/{tag}")
+    run("git", "verify-tag", tag_object)
+    if output("git", "rev-parse", f"{tag_object}^{{commit}}") != head:
+        raise SystemExit(f"[publish] {tag} changed during verification")
+    return tag_object
 
 
 def package_path(version: Version) -> Path:
@@ -210,34 +235,66 @@ def seal_package(version: Version) -> str:
     return digest
 
 
-def publish_source(version: Version) -> None:
-    head = output("git", "rev-parse", "HEAD")
-    tag = version.tag()
+def publish_source(version: Version, head: str, tag_object: str, *, push: bool) -> None:
+    branch = "refs/heads/main"
+    tag = f"refs/tags/{version.tag()}"
+    expected = {branch: head, tag: tag_object, f"{tag}^{{}}": head}
     for remote in AUTHORITATIVE_REMOTES:
-        run("git", "push", "--atomic", remote, "main", tag)
-        branch = output("git", "ls-remote", remote, "refs/heads/main").split()[0]
-        peeled = output("git", "ls-remote", remote, f"refs/tags/{tag}^{{}}").split()[0]
-        if branch != head or peeled != head:
+        if push:
+            run(
+                "git",
+                "push",
+                "--atomic",
+                remote,
+                f"{head}:{branch}",
+                f"{tag_object}:{tag}",
+            )
+        rows = output("git", "ls-remote", remote, *expected).splitlines()
+        found = {ref: oid for oid, ref in (row.split() for row in rows)}
+        if found != expected:
             raise SystemExit(
-                f"[publish] {remote} provenance mismatch: main={branch} {tag}={peeled} expected={head}"
+                f"[publish] {remote} does not match the local release commit and signed tag"
             )
         print(f"[publish] verified {remote} main and {tag} at {head}", flush=True)
 
 
+def require_head(head: str) -> None:
+    require_clean_worktree()
+    if output("git", "rev-parse", "HEAD") != head:
+        raise SystemExit("[publish] release commit changed")
+
+
 def release(explicit: str | None, install: bool) -> None:
     require_clean_worktree()
+    if output("git", "branch", "--show-current") != "main":
+        raise SystemExit("[publish] release from main")
     preflight_remotes()
     version = planned_version(explicit)
-    if crate_version_published(version):
-        raise SystemExit(f"[publish] crates.io already contains {version}")
-    prepare_release_commit(version)
+    published = published_checksum(version)
+    if published is None:
+        prepare_release_commit(version)
+    head = output("git", "rev-parse", "HEAD")
+    if current_version() != version or (published and tagged_commit(version) != head):
+        raise SystemExit(f"[publish] {version} already exists; resume at its signed tag on main")
     require_clean_worktree()
+    run("git", "verify-commit", head)
     run("./check.py", "verify")
-    ensure_tag(version)
-    seal_package(version)
-    publish_source(version)
-    run("cargo", "publish", "--locked", "-p", "memview")
+    require_head(head)
+    tag_object = ensure_tag(version, head, create=published is None)
+    digest = seal_package(version)
+    # The registry can accept a crate before the client sees the reply.
+    # In that case neither remote may change, even to repair missing refs.
+    if published is not None and digest != published:
+        raise SystemExit(f"[publish] local package differs from crates.io {version}")
+    require_head(head)
+    publish_source(version, head, tag_object, push=published is None)
+    require_head(head)
+    if published is None:
+        run("cargo", "publish", "--locked", "--registry", "crates-io", "-p", "memview")
+    else:
+        print(f"[publish] verified crates.io {version} sha256={digest}", flush=True)
     if install:
+        require_head(head)
         run("./check.py", "install")
     print(f"[publish] released memview {version}", flush=True)
 
@@ -246,7 +303,7 @@ def plan(explicit: str | None) -> None:
     require_clean_worktree()
     preflight_remotes()
     version = planned_version(explicit)
-    availability = "published" if crate_version_published(version) else "available"
+    availability = "published" if published_checksum(version) is not None else "available"
     print(f"[publish] plan: memview {version} ({availability})", flush=True)
     print("[publish] commit/tag -> github -> crates.io -> local install", flush=True)
 
@@ -260,7 +317,9 @@ def parse_args() -> argparse.Namespace:
         command = commands.add_parser(name)
         command.add_argument("--version", help="explicit x.y.z version; defaults to the next patch")
     commands.choices["release"].add_argument(
-        "--no-install", action="store_true", help="skip the post-publication local install"
+        "--no-install",
+        action="store_true",
+        help="skip the post-publication local install",
     )
     return parser.parse_args()
 
