@@ -153,11 +153,11 @@ impl MappingLedgers {
         self.first_loading().is_some()
     }
 
-    pub(super) fn warnings(&self) -> impl Iterator<Item = &str> {
-        self.selected.iter().flat_map(|(_, state)| match state {
-            MappingState::Loading(_) => [].iter().map(String::as_str),
-            MappingState::Ready(ledger) => ledger.warnings.iter().map(String::as_str),
-        })
+    pub(super) fn warnings(&self, key: ProcessKey) -> &[String] {
+        match &self.selected {
+            Some((selected, MappingState::Ready(ledger))) if *selected == key => &ledger.warnings,
+            _ => &[],
+        }
     }
 }
 

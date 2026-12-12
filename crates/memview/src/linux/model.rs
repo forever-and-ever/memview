@@ -643,6 +643,14 @@ metric_catalog! {
 }
 
 impl Metric {
+    /// The kernel reports PSS categories in `smaps_rollup`, not per mapping.
+    pub fn per_mapping(self) -> Self {
+        match self {
+            Self::Pss | Self::Uss | Self::Rss | Self::SwapPss => self,
+            Self::Anonymous | Self::File | Self::Shmem => Self::Pss,
+        }
+    }
+
     pub fn cmp_rollup(self, lhs: MemoryRollup, rhs: MemoryRollup) -> Ordering {
         rhs.metric(self).cmp(&lhs.metric(self))
     }

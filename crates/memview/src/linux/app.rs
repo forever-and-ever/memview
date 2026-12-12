@@ -565,7 +565,7 @@ pub struct App {
 }
 
 enum Modal {
-    Help(Help),
+    Help(Help, Vec<String>),
     Search(SearchDraft),
     Kill(KillConfirmation),
 }
@@ -642,7 +642,7 @@ impl App {
             search: None,
             process_search: SearchSummary::new(state.metric.label()),
             tmpfs_search: SearchSummary::new("allocated"),
-            shared_search: SearchSummary::new(state.metric.label()),
+            shared_search: SearchSummary::new(state.metric.per_mapping().label()),
             process_folds: BTreeMap::new(),
             tmpfs_folds: BTreeMap::new(),
             process_mappings: MappingLedgers::default(),
@@ -893,22 +893,21 @@ impl App {
         }
     }
 
-    fn active_stamp(&self) -> Option<super::model::CaptureStamp> {
+    fn active_report(&self) -> Option<(super::model::CaptureStamp, &[String])> {
+        fn report<T>(ledger: &Ledger<T>) -> (super::model::CaptureStamp, &[String]) {
+            (ledger.stamp, &ledger.warnings)
+        }
+
         match self.tab {
-            Tab::Overview => self.ledgers.inventory.as_ref().map(|ledger| ledger.stamp),
-            Tab::Processes => self.ledgers.processes.as_ref().map(|ledger| ledger.stamp),
-            Tab::Tmpfs => self.ledgers.tmpfs.as_ref().map(|ledger| ledger.stamp),
-            Tab::Shared => self.ledgers.shared.as_ref().map(|ledger| ledger.stamp),
+            Tab::Overview => self.ledgers.inventory.as_ref().map(report),
+            Tab::Processes => self.ledgers.processes.as_ref().map(report),
+            Tab::Tmpfs => self.ledgers.tmpfs.as_ref().map(report),
+            Tab::Shared => self.ledgers.shared.as_ref().map(report),
         }
     }
 
-    pub fn active_ledger_ready(&self) -> bool {
-        match self.tab {
-            Tab::Overview => self.ledgers.inventory.is_some(),
-            Tab::Processes => self.ledgers.processes.is_some(),
-            Tab::Tmpfs => self.ledgers.tmpfs.is_some(),
-            Tab::Shared => self.ledgers.shared.is_some(),
-        }
+    fn active_stamp(&self) -> Option<super::model::CaptureStamp> {
+        self.active_report().map(|(stamp, _)| stamp)
     }
 
     pub fn meminfo(&self) -> Option<&Meminfo> {
@@ -966,34 +965,37 @@ impl App {
         )
     }
 
-    pub fn warnings(&self) -> Vec<&str> {
-        let mut warnings = Vec::new();
-        match self.tab {
-            Tab::Overview => {
-                if let Some(ledger) = &self.ledgers.inventory {
-                    warnings.extend(ledger.warnings.iter().map(String::as_str));
-                }
-            }
-            Tab::Processes => {
-                if let Some(ledger) = &self.ledgers.processes {
-                    warnings.extend(ledger.warnings.iter().map(String::as_str));
-                }
-            }
-            Tab::Tmpfs => {
-                if let Some(ledger) = &self.ledgers.tmpfs {
-                    warnings.extend(ledger.warnings.iter().map(String::as_str));
-                }
-            }
-            Tab::Shared => {
-                if let Some(ledger) = &self.ledgers.shared {
-                    warnings.extend(ledger.warnings.iter().map(String::as_str));
-                }
-            }
+    pub fn warnings(&self) -> &[String] {
+        self.active_report().map_or(&[], |(_, warnings)| warnings)
+    }
+
+    fn mapping_warnings(&self) -> &[String] {
+        if self.tab == Tab::Processes
+            && let Some(process) = self.selected_process()
+        {
+            self.process_mappings.warnings(process.key())
+        } else {
+            &[]
         }
-        if self.tab == Tab::Processes {
-            warnings.extend(self.process_mappings.warnings());
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.warnings().len() + self.mapping_warnings().len()
+    }
+
+    // A new worker result must not move the notes under someone reading them.
+    fn warning_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.warnings().is_empty() {
+            notes.push(format!(
+                "{} · {}",
+                self.tab.title(),
+                self.current_time_label()
+            ));
+            notes.extend_from_slice(self.warnings());
         }
-        warnings
+        notes.extend_from_slice(self.mapping_warnings());
+        notes
     }
 
     pub fn sections(&self) -> [Section<Action>; 3] {
@@ -1045,9 +1047,10 @@ impl App {
     }
 
     fn rebuild_shared_rows(&mut self) {
+        let metric = self.metric.per_mapping();
         let (rows, summary) = self.ledgers.shared_data().map_or_else(
-            || (Vec::new(), SearchSummary::new(self.metric.label())),
-            |shared| build_shared_rows(shared, self.metric, self.search.as_ref()),
+            || (Vec::new(), SearchSummary::new(metric.label())),
+            |shared| build_shared_rows(shared, metric, self.search.as_ref()),
         );
         self.shared_search = summary;
         self.shared_rows.install(rows);
@@ -1061,13 +1064,13 @@ impl App {
     pub fn search_draft(&self) -> Option<&SearchDraft> {
         match &self.modal {
             Some(Modal::Search(draft)) => Some(draft),
-            Some(Modal::Help(_) | Modal::Kill(_)) | None => None,
+            Some(Modal::Help(..) | Modal::Kill(_)) | None => None,
         }
     }
 
-    pub fn help(&self) -> Option<&Help> {
+    pub fn help(&self) -> Option<(&Help, &[String])> {
         match &self.modal {
-            Some(Modal::Help(help)) => Some(help),
+            Some(Modal::Help(help, notes)) => Some((help, notes)),
             Some(Modal::Search(_) | Modal::Kill(_)) | None => None,
         }
     }
@@ -1075,7 +1078,7 @@ impl App {
     pub fn kill_confirmation(&self) -> Option<&KillConfirmation> {
         match &self.modal {
             Some(Modal::Kill(confirmation)) => Some(confirmation),
-            Some(Modal::Help(_) | Modal::Search(_)) | None => None,
+            Some(Modal::Help(..) | Modal::Search(_)) | None => None,
         }
     }
 
@@ -1192,7 +1195,7 @@ impl App {
         if self.search_draft().is_some() {
             return self.handle_search_key(key);
         }
-        if let Some(Modal::Help(help)) = &mut self.modal {
+        if let Some(Modal::Help(help, _)) = &mut self.modal {
             // Ctrl-C quits from anywhere, the help card included.
             if Shortcut::Ctrl('c').matches(key) {
                 return true;
@@ -1204,7 +1207,13 @@ impl App {
         }
 
         match self.keymap.resolve(&self.tab.sections(), key) {
-            Resolution::Ignored | Resolution::Pending => false,
+            // A failed sequence consumes its suffix. Only quit may interrupt it;
+            // an unknown suffix must not execute an unrelated command.
+            Resolution::Ignored => super::nav::QUIT
+                .commands
+                .iter()
+                .any(|command| command.0.matches(key)),
+            Resolution::Pending => false,
             Resolution::Command(action) => self.execute(action, commands),
         }
     }
@@ -1212,14 +1221,20 @@ impl App {
     fn execute(&mut self, action: Action, commands: &WorkerPort) -> bool {
         match action {
             Action::Quit => return true,
-            Action::ShowHelp => self.modal = Some(Modal::Help(Help::default())),
+            Action::ShowHelp => {
+                self.modal = Some(Modal::Help(Help::default(), self.warning_notes()));
+            }
             Action::OpenSearch => self.open_search(),
             Action::ClearSearch => self.clear_search(),
             Action::NextTab => self.select_tab(self.tab.next(), commands),
             Action::PreviousTab => self.select_tab(self.tab.previous(), commands),
             Action::SelectTab(tab) => self.select_tab(tab, commands),
             Action::CycleMetric => {
-                self.metric = self.metric.next();
+                self.metric = if self.tab == Tab::Shared {
+                    self.metric.per_mapping().next().per_mapping()
+                } else {
+                    self.metric.next()
+                };
                 self.projection_debt.strike(Projection::Processes);
                 self.projection_debt.strike(Projection::Shared);
                 self.project_current_pane();
@@ -1257,7 +1272,7 @@ impl App {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, commands: &WorkerPort) -> bool {
         match &mut self.modal {
-            Some(Modal::Help(help)) => return help.mouse(mouse),
+            Some(Modal::Help(help, _)) => return help.mouse(mouse),
             Some(Modal::Search(_) | Modal::Kill(_)) => return false,
             None => self.keymap.cancel(),
         }

@@ -1,8 +1,8 @@
 use super::activity::Activity;
 use super::app::{App, FlatProcessRow, FlatSharedRow, FlatTmpfsRow, RowFold};
 use super::model::{
-    Bytes, Meminfo, MeminfoEntry, NvidiaPoolLedger, ObjectUsage, PhysicalResidual, Pid,
-    ProcessCoverage, ProcessMemory, ProcessTotals, Processes, Shared, TmpfsMount,
+    Bytes, Meminfo, MeminfoEntry, Metric, NvidiaPoolLedger, ObjectUsage, PhysicalResidual, Pid,
+    ProcessMemory, Processes, Shared, TmpfsMount,
 };
 use super::search::SearchRole;
 use libshimmer::Motion;
@@ -30,15 +30,16 @@ pub fn render(frame: &mut Frame<'_>, app: &App, activity: &Activity) {
 
     frame.render_widget(header(app), chunks[0]);
     render_activity(frame, app, activity, chunks[0]);
-    if app.active_ledger_ready() {
-        render_body(frame, app, chunks[1]);
-    } else {
-        render_loading(frame, app, chunks[1]);
-    }
+    render_body(frame, app, chunks[1]);
     frame.render_widget(footer(app), chunks[2]);
 
-    if let Some(help) = app.help() {
-        help.render(frame, &app.sections(), NOTES);
+    if let Some((help, warnings)) = app.help() {
+        let notes = warnings
+            .iter()
+            .map(String::as_str)
+            .chain(NOTES.iter().copied())
+            .collect::<Vec<_>>();
+        help.render(frame, &app.sections(), &notes);
     }
     if app.kill_confirmation().is_some() {
         render_kill_confirmation(frame, app, area);
@@ -76,10 +77,15 @@ fn header_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(label, style));
         spans.push(Span::raw("  "));
     }
-    spans.push(Span::styled(
-        format!("sort {}", app.metric.label()),
-        GOLD.fg(),
-    ));
+    let sort = match app.tab {
+        super::app::Tab::Overview => None,
+        super::app::Tab::Tmpfs => Some("allocated"),
+        super::app::Tab::Processes => Some(app.metric.label()),
+        super::app::Tab::Shared => Some(app.metric.per_mapping().label()),
+    };
+    if let Some(label) = sort {
+        spans.push(Span::styled(format!("sort {label}"), GOLD.fg()));
+    }
     if matches!(app.tab, super::app::Tab::Processes | super::app::Tab::Tmpfs) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
@@ -126,6 +132,11 @@ fn render_activity(frame: &mut Frame<'_>, app: &App, activity: &Activity, area: 
 
 fn footer(app: &App) -> Paragraph<'_> {
     let mut spans = Vec::new();
+    match app.warning_count() {
+        0 => {}
+        1 => spans.push(Span::styled("? 1 warning  ", GOLD.fg())),
+        count => spans.push(Span::styled(format!("? {count} warnings  "), GOLD.fg())),
+    }
     if app.tab.drives_process_scans()
         && let Some(reason) = app.refresh_pause()
     {
@@ -188,10 +199,11 @@ fn render_loading(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let Some(meminfo) = app.meminfo() else {
+    let Some(inventory) = app.inventory() else {
         render_loading(frame, app, area);
         return;
     };
+    let meminfo = &inventory.meminfo;
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
@@ -211,27 +223,17 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .map(|entry| row_meminfo(entry, meminfo))
         .collect::<Vec<_>>();
     frame.render_widget(
-        Table::new(
+        ledger_table(
+            columns[0],
             mem_rows,
-            [
-                Constraint::Length(18),
-                Constraint::Length(16),
-                Constraint::Length(8),
-            ],
+            [("Kernel counter", 14), ("Value", 10), ("% total", 8)],
         )
-        .header(header_row(["Kernel Counter", "Value", "% total"]))
-        .block(panel("meminfo", false))
-        .column_spacing(1),
+        .block(panel("meminfo", false)),
         columns[0],
     );
 
     let physical_rows = meminfo.physical_ledger().map_or_else(
-        || {
-            vec![summary_text_row(
-                "Physical ledger",
-                "required counters absent",
-            )]
-        },
+        || vec![summary_text_row("Physical ledger", "unavailable")],
         |physical| {
             let mut rows = vec![
                 accounting_row("Allocated RAM", physical.allocated, physical.total),
@@ -240,16 +242,11 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 accounting_row("HugeTLB", physical.hugetlb, physical.total),
                 accounting_row("Kernel counters", physical.kernel, physical.total),
             ];
-            let nvidia = app
-                .inventory()
-                .map_or(NvidiaPoolLedger::Unsupported, |inventory| {
-                    inventory.nvidia_pools
-                });
+            let nvidia = inventory.nvidia_pools;
             match physical.residual {
-                PhysicalResidual::Inconsistent { excess } => rows.push(summary_text_row(
-                    "Counter overlap",
-                    &format!("classified exceeds allocated by {excess}"),
-                )),
+                PhysicalResidual::Inconsistent { excess } => {
+                    rows.push(summary_text_row("Counter overlap", &format!("+{excess}")));
+                }
                 PhysicalResidual::Estimate(direct) => match nvidia {
                     NvidiaPoolLedger::Exact(snapshot) => {
                         rows.push(accounting_row(
@@ -281,105 +278,79 @@ fn render_overview(frame: &mut Frame<'_>, app: &App, area: Rect) {
         },
     );
     frame.render_widget(
-        Table::new(
+        ledger_table(
+            right[0],
             physical_rows,
-            [Constraint::Length(24), Constraint::Length(16)],
+            [("Physical ledger", 14), ("Value", 14)],
         )
-        .header(header_row(["Physical ledger", "Value"]))
-        .block(panel("RAM reconciliation", false))
-        .column_spacing(1),
+        .block(panel("RAM reconciliation", false)),
         right[0],
     );
 
-    let process_totals = app
-        .processes()
-        .map_or_else(ProcessTotals::default, |processes| processes.totals.clone());
-    let process_coverage = app
-        .processes()
-        .map_or_else(ProcessCoverage::default, |processes| {
-            processes.tree.coverage
-        });
-    let tmpfs_allocated = app
-        .tmpfs()
-        .map_or(Bytes::ZERO, |tmpfs| tmpfs.allocated_total);
-    let sysv_rss = app
-        .inventory()
-        .map_or(Bytes::ZERO, |inventory| inventory.sysv_rss_total);
-    let sysv_segments = app
-        .inventory()
-        .map_or(0, |inventory| inventory.sysv_segments.len());
-    let overview_rows = vec![
-        summary_row(
-            &format!("Σ process PSS [{}]", app.process_capture_label()),
-            process_totals.pss,
-        ),
-        summary_row(
-            &format!("Σ process USS [{}]", app.process_capture_label()),
-            process_totals.uss,
-        ),
-        summary_row(
-            &format!("Σ process RSS [{}]", app.process_capture_label()),
-            process_totals.rss,
-        ),
-        summary_row(
-            &format!("Σ process SwapPSS [{}]", app.process_capture_label()),
-            process_totals.swap_pss,
-        ),
-        summary_row(
-            &format!("Σ process PSS anon [{}]", app.process_capture_label()),
-            process_totals.pss_anon,
-        ),
-        summary_row(
-            &format!("Σ process PSS file [{}]", app.process_capture_label()),
-            process_totals.pss_file,
-        ),
-        summary_row(
-            &format!("Σ process PSS shmem [{}]", app.process_capture_label()),
-            process_totals.pss_shmem,
-        ),
-        summary_row(
-            &format!("Σ tmpfs allocated [{}]", app.tmpfs_capture_label()),
-            tmpfs_allocated,
-        ),
-        summary_row("Σ SysV shm RSS", sysv_rss),
-    ];
+    let mut overview_rows = Vec::new();
+    if let Some(processes) = app.processes() {
+        let capture = app.process_capture_label();
+        let totals = &processes.totals;
+        for (metric, value) in [
+            (Metric::Pss, totals.pss),
+            (Metric::Uss, totals.uss),
+            (Metric::Rss, totals.rss),
+            (Metric::SwapPss, totals.swap_pss),
+            (Metric::Anonymous, totals.pss_anon),
+            (Metric::File, totals.pss_file),
+            (Metric::Shmem, totals.pss_shmem),
+        ] {
+            let label = format!("Σ {} [{capture}]", metric.label());
+            let available = if metric == Metric::Rss {
+                processes.tree.coverage.captured
+            } else {
+                processes.tree.coverage.exact_rollups
+            };
+            overview_rows.push(if available > 0 {
+                summary_row(&label, value)
+            } else {
+                summary_text_row(&label, "—")
+            });
+        }
+    } else {
+        overview_rows.push(summary_text_row("Processes", "pending"));
+    }
+    overview_rows.push(if let Some(tmpfs) = app.tmpfs() {
+        let label = format!("Σ tmpfs [{}]", app.tmpfs_capture_label());
+        if tmpfs.mounts.is_empty() && tmpfs.coverage.inaccessible_filesystems > 0 {
+            summary_text_row(&label, "—")
+        } else {
+            summary_row(&label, tmpfs.allocated_total)
+        }
+    } else {
+        summary_text_row("Tmpfs", "unscanned")
+    });
+    overview_rows.push(summary_row("Σ SysV shm RSS", inventory.sysv_rss_total));
     frame.render_widget(
-        Table::new(
-            overview_rows,
-            [Constraint::Length(24), Constraint::Length(16)],
-        )
-        .header(header_row(["Lens", "Value"]))
-        .block(panel("independent attribution captures", false))
-        .column_spacing(1),
+        ledger_table(right[1], overview_rows, [("Lens", 14), ("Value", 10)])
+            .block(panel("independent attribution captures", false)),
         right[1],
     );
 
     let warnings = app.warnings();
     let warning_lines = if warnings.is_empty() {
-        vec![Line::from(Span::styled(
-            format!(
-                "No probe warnings. Captured {}/{} processes ({} vanished, {} inaccessible), \
-                 {sysv_segments} SysV segments; scan {} ms. Rollups exact/status: {}/{}; maps \
-                 exact/inaccessible/deferred: {}/{}/{}. The physical residual is an estimate from \
-                 selected /proc/meminfo counters, which can overlap or omit ownership.",
-                process_coverage.captured,
-                process_coverage.candidates,
-                process_coverage.vanished,
-                process_coverage.inaccessible,
-                app.last_capture_elapsed().as_millis(),
-                process_coverage.exact_rollups,
-                process_coverage.status_rollups,
-                process_coverage.exact_maps,
-                process_coverage.inaccessible_maps,
-                process_coverage.deferred_maps,
-            ),
-            FG.fg(),
+        let coverage = app.processes().map_or_else(
+            || "Process capture pending.".to_owned(),
+            |processes| {
+                let c = processes.tree.coverage;
+                format!("Captured {}/{} processes ({} vanished, {} inaccessible). Rollups exact/status: {}/{}; maps exact/inaccessible/deferred: {}/{}/{}.", c.captured, c.candidates,c.vanished,c.inaccessible,c.exact_rollups,c.status_rollups,c.exact_maps,c.inaccessible_maps,c.deferred_maps)
+            },
+        );
+        vec![Line::from(format!(
+            "{coverage} {} SysV segments; inventory scan {} ms.",
+            inventory.sysv_segments.len(),
+            app.last_capture_elapsed().as_millis()
         ))]
     } else {
         warnings
             .iter()
-            .take(24)
-            .map(|warning| Line::from(Span::styled(*warning, HOT.fg())))
+            .take(usize::from(right[2].height))
+            .map(|warning| Line::from(Span::styled(warning.as_str(), HOT.fg())))
             .collect::<Vec<_>>()
     };
     frame.render_widget(
@@ -423,6 +394,7 @@ fn render_processes(frame: &mut Frame<'_>, app: &App, area: Rect) {
         return;
     }
 
+    let [primary, second, third] = lenses(app.metric);
     let rows = app.process_rows();
     let selected = app.selected_process_row();
     let visible = slice_window(rows, selected, columns[0].height.saturating_sub(4) as usize);
@@ -440,23 +412,20 @@ fn render_processes(frame: &mut Frame<'_>, app: &App, area: Rect) {
         })
         .collect::<Vec<_>>();
     frame.render_widget(
-        Table::new(
+        ledger_table(
+            columns[0],
             process_rows,
             [
-                Constraint::Length(30),
-                Constraint::Length(8),
-                Constraint::Length(8),
-                Constraint::Length(9),
-                Constraint::Length(9),
-                Constraint::Length(9),
-                Constraint::Min(24),
+                ("Task", 13),
+                (primary.label(), 10),
+                ("PID", 7),
+                (second.label(), 10),
+                (third.label(), 10),
+                ("User", 9),
+                ("Command", 27),
             ],
         )
-        .header(header_row([
-            "Task", "PID", "User", "PSS", "USS", "RSS", "Command",
-        ]))
-        .block(panel("process tree", true).title(tally(app.tree_scope.label())))
-        .column_spacing(1),
+        .block(panel("process tree", true).title(tally(app.tree_scope.label()))),
         columns[0],
     );
 
@@ -530,19 +499,18 @@ fn render_processes(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .map(|object| row_object_usage(object, capacity))
             .collect::<Vec<_>>();
         frame.render_widget(
-            Table::new(
+            ledger_table(
+                right[1],
                 object_rows,
                 [
-                    Constraint::Length(9),
-                    Constraint::Length(10),
-                    Constraint::Length(10),
-                    Constraint::Length(7),
-                    Constraint::Min(24),
+                    ("Object", 11),
+                    ("PSS", 10),
+                    ("Kind", 8),
+                    ("RSS", 10),
+                    ("VMAs", 7),
                 ],
             )
-            .header(header_row(["Kind", "PSS", "RSS", "VMAs", "Object"]))
-            .block(panel("selected mappings", false))
-            .column_spacing(1),
+            .block(panel("selected mappings", false)),
             right[1],
         );
     }
@@ -590,30 +558,23 @@ fn render_tmpfs(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .map(|(offset, row)| row_tmpfs(tmpfs, row, visible.start + offset == selected, capacity))
         .collect::<Vec<_>>();
     frame.render_widget(
-        Table::new(
+        ledger_table(
+            columns[0],
             table_rows,
             [
-                Constraint::Length(32),
-                Constraint::Length(8),
-                Constraint::Length(12),
-                Constraint::Length(12),
-                Constraint::Min(20),
+                ("Entry", 13),
+                ("Allocated", 10),
+                ("Logical", 10),
+                ("Kind", 8),
+                ("Path", 26),
             ],
         )
-        .header(header_row([
-            "Entry",
-            "Kind",
-            "Allocated",
-            "Logical",
-            "Path",
-        ]))
         .block(panel("tmpfs generation", true).title(tally(&format!(
             "{}/{} filesystems; {} walk gaps",
             tmpfs.coverage.captured_filesystems,
             tmpfs.coverage.unique_filesystems,
             tmpfs.coverage.walk_errors
-        ))))
-        .column_spacing(1),
+        )))),
         columns[0],
     );
 
@@ -643,6 +604,7 @@ fn render_shared(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
         .split(area);
+    let [metric, comparison, _] = lenses(app.metric.per_mapping());
     let rows = app.shared_rows();
     let selected = app.selected_shared_row();
     let visible = slice_window(rows, selected, columns[0].height.saturating_sub(4) as usize);
@@ -655,30 +617,27 @@ fn render_shared(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 row,
                 visible.start + offset == selected,
                 capacity,
-                app.metric,
+                [metric, comparison],
             )
         })
         .collect::<Vec<_>>();
     frame.render_widget(
-        Table::new(
+        ledger_table(
+            columns[0],
             rows,
             [
-                Constraint::Length(8),
-                Constraint::Length(7),
-                Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(7),
-                Constraint::Min(24),
+                ("Object", 13),
+                (metric.label(), 10),
+                ("Kind", 8),
+                ("Tasks", 7),
+                (comparison.label(), 10),
+                ("VMAs", 7),
             ],
         )
-        .header(header_row([
-            "Kind", "Tasks", "PSS", "RSS", "VMAs", "Object",
-        ]))
         .block(panel("backing ledger", true).title(tally(&format!(
             "{}/{} maps exact",
             shared.coverage.exact_maps, shared.coverage.captured
-        ))))
-        .column_spacing(1),
+        )))),
         columns[0],
     );
 
@@ -718,29 +677,28 @@ fn render_shared(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .iter()
             .map(|consumer| {
                 Row::new(vec![
-                    Cell::from(consumer.pid.to_string()),
-                    usage_cell(consumer.rollup.pss, capacity),
-                    usage_cell(consumer.rollup.rss, capacity),
                     Cell::from(consumer.name.as_str()),
+                    usage_cell(consumer.rollup.pss, capacity),
+                    Cell::from(consumer.pid.to_string()),
+                    usage_cell(consumer.rollup.rss, capacity),
                     Cell::from(consumer.command.as_str()),
                 ])
                 .style(usage_style(false, consumer.rollup.pss, capacity))
             })
             .collect::<Vec<_>>();
         frame.render_widget(
-            Table::new(
+            ledger_table(
+                right[1],
                 consumers,
                 [
-                    Constraint::Length(8),
-                    Constraint::Length(10),
-                    Constraint::Length(10),
-                    Constraint::Length(16),
-                    Constraint::Min(20),
+                    ("Name", 9),
+                    ("PSS", 10),
+                    ("PID", 7),
+                    ("RSS", 10),
+                    ("Command", 24),
                 ],
             )
-            .header(header_row(["PID", "PSS", "RSS", "Name", "Command"]))
-            .block(panel("top consumers", false))
-            .column_spacing(1),
+            .block(panel("top consumers by PSS", false)),
             right[1],
         );
     } else if app.search_summary().is_some() {
@@ -803,13 +761,24 @@ fn row_process<'a>(
         RowFold::Expanded => "▾",
     };
     let name = format!("{}{} {}", "  ".repeat(row.depth), marker, node.name);
+    let [primary, second, third] = lenses(app.metric);
+    let value = |metric| {
+        if metric != Metric::Rss
+            && matches!(node.memory, ProcessMemory::Status(_))
+            && (app.tree_scope == super::app::TreeScope::SelfOnly || node.children.is_empty())
+        {
+            Cell::from("—")
+        } else {
+            usage_cell(rollup.metric(metric), capacity)
+        }
+    };
     Row::new(vec![
         Cell::from(name),
+        value(primary),
         Cell::from(node.pid.to_string()),
+        value(second),
+        value(third),
         Cell::from(node.username.as_str()),
-        usage_cell(rollup.pss, capacity),
-        usage_cell(rollup.uss(), capacity),
-        usage_cell(rollup.rss, capacity),
         Cell::from(node.command.as_str()),
     ])
     .style(usage_style_for_role(
@@ -841,9 +810,9 @@ fn row_tmpfs<'a>(
     let label = format!("{}{} {name}", "  ".repeat(row.depth), marker);
     Row::new(vec![
         Cell::from(label),
-        Cell::from(node.kind.label()),
         usage_cell(node.allocated, capacity),
         usage_cell(node.logical, capacity),
+        Cell::from(node.kind.label()),
         Cell::from(node.path.to_string_lossy()),
     ])
     .style(usage_style_for_role(
@@ -859,16 +828,16 @@ fn row_shared<'a>(
     row: &FlatSharedRow,
     selected: bool,
     capacity: Bytes,
-    metric: super::model::Metric,
+    [metric, comparison]: [Metric; 2],
 ) -> Row<'a> {
     let object = &shared.objects[row.index];
     Row::new(vec![
+        Cell::from(object.label.as_str()),
+        usage_cell(object.rollup.metric(metric), capacity),
         Cell::from(object.kind.label()),
         Cell::from(object.mapped_processes.to_string()),
-        usage_cell(object.rollup.pss, capacity),
-        usage_cell(object.rollup.rss, capacity),
+        usage_cell(object.rollup.metric(comparison), capacity),
         Cell::from(object.regions.to_string()),
-        Cell::from(object.label.as_str()),
     ])
     .style(usage_style_for_role(
         selected,
@@ -880,11 +849,11 @@ fn row_shared<'a>(
 
 fn row_object_usage(object: &ObjectUsage, capacity: Bytes) -> Row<'_> {
     Row::new(vec![
-        Cell::from(object.kind.label()),
+        Cell::from(object.label.as_str()),
         usage_cell(object.rollup.pss, capacity),
+        Cell::from(object.kind.label()),
         usage_cell(object.rollup.rss, capacity),
         Cell::from(object.regions.to_string()),
-        Cell::from(object.label.as_str()),
     ])
     .style(usage_style(false, object.rollup.pss, capacity))
 }
@@ -944,6 +913,39 @@ fn detail_line<'a>(label: &str, value: impl Into<Cow<'a, str>>) -> Line<'a> {
         Span::styled(format!("{label:>12} "), MUTED.fg()),
         Span::styled(value.into(), FG.fg()),
     ])
+}
+
+/// The first column names the row and takes spare space. Keep the rest
+/// whole in priority order: clipping a unit changes the apparent value.
+fn ledger_table<'a, const N: usize>(
+    area: Rect,
+    rows: impl IntoIterator<Item = Row<'a>>,
+    columns: [(&'static str, u16); N],
+) -> Table<'a> {
+    let mut widths = Vec::with_capacity(N);
+    let mut room = area.width.saturating_sub(2);
+    for (_, width) in columns {
+        if widths.is_empty() {
+            widths.push(Constraint::Fill(1));
+            room = room.saturating_sub(width);
+        } else if let Some(rest) = room.checked_sub(width + 1) {
+            widths.push(Constraint::Length(width));
+            room = rest;
+        } else {
+            break;
+        }
+    }
+    Table::new(rows, widths)
+        .header(header_row(columns.map(|(label, _)| label)))
+        .column_spacing(1)
+}
+
+fn lenses(metric: Metric) -> [Metric; 3] {
+    match metric {
+        Metric::Pss => [metric, Metric::Rss, Metric::Uss],
+        Metric::Rss => [metric, Metric::Pss, Metric::Uss],
+        _ => [metric, Metric::Pss, Metric::Rss],
+    }
 }
 
 fn header_row<const N: usize>(values: [&'static str; N]) -> Row<'static> {
@@ -1059,8 +1061,8 @@ const NOTES: &[&str] = &[
      omit subsystem ownership.",
     "NVIDIA system pools appear as an independent lens when shrinker debugfs is readable; they are \
      not subtracted because the kernel snapshots can overlap or race.",
-    "PSS lenses remain zero for tasks readable only through status RSS; coverage reports the \
-     degradation.",
+    "A dash means the measurement is unavailable. A status-only task contributes RSS \
+     but no PSS or USS to totals.",
     "Tmpfs uses allocated blocks, which is closer to actual backing than file length.",
     "Tree panes auto-fold subtrees below min(1% RAM, 3% largest non-root subtree).",
     "Shared aggregates mapped objects across visible tasks: tmpfs, memfd, SYSV, files, and \

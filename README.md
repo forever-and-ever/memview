@@ -26,8 +26,12 @@ window also pauses; terminals without focus reporting still pause on inactivity.
 `r` requests an immediate refresh. Automatic scans wait at least 99 times the preceding scan's
 elapsed time, targeting at most a 1% scan duty cycle. `--refresh-ms N` sets the minimum delay
 (default 5000 ms), not a fixed sampling period. In-flight scans finish normally. Overview does not
-walk tmpfs; that work runs only in the tmpfs pane. Press `?` for the complete, scrollable key
-catalogue and accounting notes.
+walk tmpfs; that work runs only in the tmpfs pane. Press `?` for the scrollable key catalogue,
+the current pane's capture warnings and accounting notes. Warnings stay put while you read.
+
+In Processes and Shared, `s` changes the first numeric column and sorts by it. Shared offers
+PSS, USS, RSS and SwapPSS. The kernel reports the PSS breakdown by anonymous, file and
+shared memory only for whole processes. A dash marks an unavailable measurement.
 
 The only mutating action sends SIGTERM after a named, delayed confirmation through a pidfd. Reading
 other users' procfs data and NVIDIA shrinker counters depends on host permissions; do not run the

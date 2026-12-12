@@ -144,6 +144,16 @@ pub enum FoldAction {
     HideLevel,
 }
 
+pub(super) const QUIT: Binding<Action> = Binding::new(
+    "q Ctrl-C",
+    "quit",
+    &[
+        Command(Shortcut::Char('q'), Action::Quit),
+        Command(Shortcut::Ctrl('c'), Action::Quit),
+    ],
+)
+.hint("q", "quit");
+
 const APPLICATION: Section<Action> = Section {
     title: "Application",
     bindings: &[
@@ -178,36 +188,20 @@ const APPLICATION: Section<Action> = Section {
         ),
         Binding::new(
             "?",
-            "show this help",
+            "show keys, capture warnings and accounting notes",
             &[Command(Shortcut::Char('?'), Action::ShowHelp)],
         )
         .hint("?", "help"),
-        Binding::new(
-            "q Ctrl-C",
-            "quit",
-            &[
-                Command(Shortcut::Char('q'), Action::Quit),
-                Command(Shortcut::Ctrl('c'), Action::Quit),
-            ],
-        )
-        .hint("q", "quit"),
+        QUIT,
     ],
 };
 
-const OVERVIEW_BINDINGS: &[Binding<Action>] = &[
-    Binding::new(
-        "r",
-        "refresh kernel counters and SysV shm",
-        &[Command(Shortcut::Char('r'), Action::Refresh)],
-    )
-    .hint("r", "refresh"),
-    Binding::new(
-        "s",
-        "cycle memory lens",
-        &[Command(Shortcut::Char('s'), Action::CycleMetric)],
-    )
-    .hint("s", "lens"),
-];
+const OVERVIEW_BINDINGS: &[Binding<Action>] = &[Binding::new(
+    "r",
+    "refresh kernel counters and SysV shm",
+    &[Command(Shortcut::Char('r'), Action::Refresh)],
+)
+.hint("r", "refresh")];
 
 const MOVE: Binding<Action> = Binding::new(
     "j/k ↓/↑",
@@ -370,7 +364,7 @@ const TMPFS_ACTIONS: &[Binding<Action>] = &[
 const SHARED_ACTIONS: &[Binding<Action>] = &[
     Binding::new(
         "s",
-        "cycle memory lens",
+        "sort by PSS, USS, RSS or SwapPSS",
         &[Command(Shortcut::Char('s'), Action::CycleMetric)],
     )
     .hint("s", "sort"),
