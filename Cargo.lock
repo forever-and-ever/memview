@@ -1133,9 +1133,9 @@ dependencies = [
 
 [[package]]
 name = "tui-eternal"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "340442acb7f18bb2a3a0dc5a60af1a01d4ea4d9db539614d00b1db495ff5dcac"
+checksum = "082d9278d9f6925fe7128a67ae9e18743ab1d4995e3b2ff692c46f5eb17b593c"
 dependencies = [
  "crossterm",
  "libshimmer",
